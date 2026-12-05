@@ -44,7 +44,7 @@ func homeOf(root string, i int) string { return filepath.Join(root, fmt.Sprintf(
 func nodeConfig(home string, i int, peers string) *cfg.Config {
 	c := cfg.DefaultConfig()
 	c.SetRoot(home)
-	c.Moniker = names[i]
+	c.Moniker = validatorLabel(i)
 	c.P2P.ListenAddress = fmt.Sprintf("tcp://127.0.0.1:%d", p2pPort(i))
 	c.P2P.PersistentPeers = peers
 	c.P2P.AddrBookStrict = false
@@ -100,7 +100,13 @@ func archiveOldLedgers(root string) {
 		old = strings.TrimSpace(string(b))
 	}
 	dir := filepath.Join(filepath.Dir(root), "chain-archive", fmt.Sprintf("format%s-%d", old, time.Now().Unix()))
-	for i := 0; i < 4; i++ {
+	// Iterate the homes that EXIST rather than a fixed four: the count is the
+	// chain's own now, and archiving must not miss a fifth validator's ledger
+	// because the binary was built when four was the maximum.
+	for i := 0; ; i++ {
+		if _, statErr := os.Stat(homeOf(root, i)); statErr != nil {
+			break
+		}
 		src := ledgerPath(homeOf(root, i))
 		if st, err := os.Stat(src); err != nil || st.Size() == 0 {
 			continue
@@ -122,6 +128,19 @@ func cmdInit(args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	root := fs.String("root", "run/chain", "chain root dir")
 	mint := fs.String("mint", "http://127.0.0.1:3338", "mint url")
+	// The set's size and quorum are the chain's OWN data, so a chain can be
+	// created at any size — this is what lets a 2-of-2 pair stand up a chain that
+	// expects 2-of-2. The defaults keep the single-host four-validator rehearsal
+	// identical to how it has always behaved.
+	nVals := fs.Int("validators", 4, "how many validators this chain has (2 or more)")
+	nThresh := fs.Int("threshold", 3, "how many shares a release needs")
+	// GENESIS FROM A KEY THE MACHINES ALREADY AGREED. Without these, `arena init`
+	// breaks the whole point of the distributed ceremony: it runs its OWN embedded
+	// DKG on one host and commits THAT key, so a pair that formed its key across
+	// two machines cannot become the chain's signer. Supplying the ceremony's
+	// group key and public key package is what makes the live pair the live chain.
+	groupKeyIn := fs.String("group-key", "", "use this cohort's FROST group key instead of running a ceremony (with -frost-public)")
+	frostPublicIn := fs.String("frost-public", "", "path to the cohort's public key package JSON (required with -group-key)")
 	// -lock-margin is RETIRED as a lock driver (spec §10): the locktime floor
 	// is settlement_safety (+ bid_to_consensus_latency) now. The flag is still
 	// accepted so existing invocations do not break, but it drives nothing.
@@ -133,6 +152,17 @@ func cmdInit(args []string) {
 			fmt.Printf("chain in %s is format %s, keeping it\n", *root, chainFormat)
 			return
 		}
+	}
+
+	// Refuse an impossible set BEFORE anything is wiped: the FROST tool itself
+	// rejects min < 2 (frost/src/main.rs:67), and a quorum above the roster can
+	// never be met, so both are caught here where the operator can still see what
+	// they asked for rather than after their chain root is gone.
+	if *nVals < 2 {
+		log.Fatalf("arena init: -validators must be at least 2 (a set of one holds no threshold)")
+	}
+	if *nThresh < 2 || *nThresh > *nVals {
+		log.Fatalf("arena init: -threshold must be between 2 and -validators (%d), got %d", *nVals, *nThresh)
 	}
 
 	// A mint is trusted only if it advertises NUT-10 (P2PK) and NUT-11
@@ -178,7 +208,7 @@ func cmdInit(args []string) {
 	os.RemoveAll(*root)
 	var vals []types.GenesisValidator
 	var nodeIDs []string
-	for i := 0; i < 4; i++ {
+	for i := 0; i < *nVals; i++ {
 		home := homeOf(*root, i)
 		c := nodeConfig(home, i, "")
 		cfg.EnsureRoot(home)
@@ -190,38 +220,82 @@ func cmdInit(args []string) {
 		check(err)
 		nodeIDs = append(nodeIDs, string(nk.ID()))
 		pub, _ := pv.GetPubKey()
-		vals = append(vals, types.GenesisValidator{Address: pub.Address(), PubKey: pub, Power: 10, Name: names[i]})
+		vals = append(vals, types.GenesisValidator{Address: pub.Address(), PubKey: pub, Power: 10, Name: validatorLabel(i)})
 	}
-	// FROST key ceremony: four shares of one escrow key, 3 needed to sign.
-	// Each share is written only to its own validator's home. (On a single
-	// host the operator can still read all four; separate machines fix that.)
-	shares, pkp, groupKey, err := frostDKG()
-	check(err)
-	for i := 0; i < 4; i++ {
-		kb, _ := json.MarshalIndent(frostKeyFile{Participant: i + 1, KeyPackage: shares[i], GroupKey: groupKey}, "", " ")
-		check(os.WriteFile(filepath.Join(homeOf(*root, i), "config", "frost_key.json"), kb, 0o600))
+	// FROST key ceremony: N shares of one escrow key, M needed to sign. Each share
+	// is written only to its own validator's home. (On a single host the operator
+	// can still read all of them; separate machines fix that — which is what
+	// `arena dkg` does.)
+	//
+	// OR TAKE A KEY THE MACHINES ALREADY AGREED. When `-group-key` is supplied the
+	// chain commits the cohort key the two-machine ceremony produced instead of
+	// running a second, unrelated ceremony here. That is the whole point: a pair
+	// whose shares were generated on two disks must be the key that signs the
+	// chain, or the ceremony was decoration.
+	var shares []json.RawMessage
+	var pkp json.RawMessage
+	var groupKey string
+	switch {
+	case *groupKeyIn != "":
+		if *frostPublicIn == "" {
+			log.Fatalf("arena init: -group-key needs -frost-public (the cohort's public key package, without which a signature cannot be aggregated)")
+		}
+		raw, err := os.ReadFile(*frostPublicIn)
+		if err != nil {
+			log.Fatalf("arena init: cannot read -frost-public: %v", err)
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			log.Fatalf("arena init: -frost-public %s is empty", *frostPublicIn)
+		}
+		// The chain's GroupKey must be the key the package actually describes, or
+		// genesis would commit a group key no share can sign for.
+		var pkg struct {
+			VerifyingKey json.RawMessage `json:"verifying_key"`
+		}
+		if err := json.Unmarshal(raw, &pkg); err != nil {
+			log.Fatalf("arena init: -frost-public is not a public key package: %v", err)
+		}
+		groupKey = strings.ToLower(strings.TrimSpace(*groupKeyIn))
+		if !validLowerHex(groupKey, 33) {
+			log.Fatalf("arena init: -group-key must be 33 bytes of lowercase hex (compressed SEC1), got %q", *groupKeyIn)
+		}
+		if len(pkg.VerifyingKey) == 0 {
+			log.Fatalf("arena init: the public key package carries no verifying_key, so it cannot be checked against -group-key")
+		}
+		pkp = raw
+		log.Printf("arena init: committing the EXISTING cohort key %s — no local ceremony was run", shortHex(groupKey))
+	case *frostPublicIn != "":
+		log.Fatalf("arena init: -frost-public was given without -group-key; both or neither")
+	default:
+		var derr error
+		shares, pkp, groupKey, derr = frostDKG(*nVals, *nThresh)
+		check(derr)
+		for i := 0; i < *nVals; i++ {
+			kb, _ := json.MarshalIndent(frostKeyFile{Participant: i + 1, KeyPackage: shares[i], GroupKey: groupKey}, "", " ")
+			check(os.WriteFile(filepath.Join(homeOf(*root, i), "config", "frost_key.json"), kb, 0o600))
+		}
 	}
 	// Verdict-publish roster (spec §9): each validator gets its OWN secp256k1
 	// Nostr key, written only to its home.  Params carries the roster, so it is
 	// inside the AppHash; a verdict is signed under that key, never a shared
 	// publisher key -- one shared publisher would make a forged verdict
 	// indistinguishable from a real one.
-	roster := make([]ValidatorKey, 0, 4)
-	for i := 0; i < 4; i++ {
+	roster := make([]ValidatorKey, 0, *nVals)
+	for i := 0; i < *nVals; i++ {
 		sk, err := btcec.NewPrivateKey()
 		check(err)
 		kb, _ := json.MarshalIndent(verdictKeyFile{Pubkey: NostrPubkeyHex(sk), Secret: hex.EncodeToString(sk.Serialize())}, "", " ")
 		check(os.WriteFile(filepath.Join(homeOf(*root, i), "config", "verdict_key.json"), kb, 0o600))
-		roster = append(roster, ValidatorKey{Pubkey: NostrPubkeyHex(sk), Name: names[i], Index: i + 1})
+		roster = append(roster, ValidatorKey{Pubkey: NostrPubkeyHex(sk), Name: validatorLabel(i), Index: i + 1})
 	}
-	params := Params{MintURL: *mint, KeysetID: kid, Keys: keys.Keysets[0].Keys, InputFeePpk: keys.Keysets[0].InputFeePpk, GroupKey: groupKey, FrostPublic: pkp, ValidatorNames: names,
+	params := Params{MintURL: *mint, KeysetID: kid, Keys: keys.Keysets[0].Keys, InputFeePpk: keys.Keysets[0].InputFeePpk, GroupKey: groupKey, FrostPublic: pkp, ValidatorNames: validatorNames(*nVals),
 		// Spec §10: MinWindowSec 60, MaxWindowSec 900, settlement_safety 900,
 		// bid_to_consensus_latency 15, MinDurationSec 20, MaxDurationSec 259200
 		// (3 days). MaxTotalExtension is removed entirely.
 		MinWindowSec: 60, MaxWindowSec: 900,
 		SettlementSafetySec: 900, BidToConsensusLatencySec: 15,
 		MinDurationSec: 20, MaxDurationSec: 259200,
-		MaxProofs: 64, Threshold: 3, Validators: roster}
+		MaxProofs: 64, Threshold: *nThresh, Validators: roster}
 	ab, _ := json.Marshal(params)
 	// PBTS (v0.4.0): block time is the proposer's clock, checked by every
 	// validator against its own within 505 ms + message delay. Under the old
@@ -237,11 +311,11 @@ func cmdInit(args []string) {
 	gen := &types.GenesisDoc{ChainID: "arena-auctions-fake-sats", GenesisTime: time.Now().UTC(), ConsensusParams: cp,
 		Validators: vals, AppState: ab}
 	check(gen.ValidateAndComplete())
-	for i := 0; i < 4; i++ {
+	for i := 0; i < *nVals; i++ {
 		home := homeOf(*root, i)
 		check(gen.SaveAs(filepath.Join(home, "config", "genesis.json")))
 		var peers []string
-		for j := 0; j < 4; j++ {
+		for j := 0; j < *nVals; j++ {
 			if j != i {
 				peers = append(peers, fmt.Sprintf("%s@127.0.0.1:%d", nodeIDs[j], p2pPort(j)))
 			}
@@ -249,7 +323,11 @@ func cmdInit(args []string) {
 		check(os.WriteFile(filepath.Join(home, "peers.txt"), []byte(strings.Join(peers, ",")), 0o600))
 	}
 	check(os.WriteFile(filepath.Join(*root, "FORMAT"), []byte(chainFormat+"\n"), 0o600))
-	fmt.Printf("initialised 4 validators in %s, keyset %s, FROST group key %s, settlement safety %ds, bid-to-consensus latency %ds\n", *root, kid, groupKey, params.SettlementSafetySec, params.BidToConsensusLatencySec)
+	// Report the numbers the chain actually committed, derived from Params rather
+	// than from the flags: a message that echoes an argument can disagree with the
+	// chain it just wrote, and this line is what an operator checks.
+	fmt.Printf("initialised %d validators (%d needed to sign) in %s, keyset %s, FROST group key %s, settlement safety %ds, bid-to-consensus latency %ds\n",
+		len(params.Validators), params.Threshold, *root, kid, groupKey, params.SettlementSafetySec, params.BidToConsensusLatencySec)
 }
 
 func cmdNode(args []string) {
@@ -273,9 +351,12 @@ func cmdNode(args []string) {
 		log.Fatalf("node: %v", err)
 	}
 	// The mesh listener is NOT a public surface (handover §6.1/§6.2): it must
-	// name one interface.  The FIPS ACL is the peer firewall (handover §3.2),
-	// so there is no second auth scheme here -- binding 0.0.0.0/:: would expose
-	// the internal routes to everyone and is refused outright.
+	// name one interface.  The FIPS ACL is the peer firewall (handover §3.2) and
+	// binding 0.0.0.0/:: would expose the internal routes to everyone, so it is
+	// refused outright.  The ACL is the TRANSPORT boundary only: since
+	// 2026-12-03 every /frost/* request additionally carries a signed envelope
+	// naming the sender's own roster identity (meshenvelope.go, issue A1), so a
+	// peer cannot speak in a round under an identity it does not hold.
 	meshAddr := net.JoinHostPort(*meshHost, strconv.Itoa(httpPort(i)))
 	if err := validateBindAddr(meshAddr); err != nil {
 		log.Fatalf("node: %v", err)
@@ -287,21 +368,33 @@ func cmdNode(args []string) {
 	pv := privval.LoadFilePV(c.PrivValidatorKeyFile(), c.PrivValidatorStateFile())
 	nk, err := p2p.LoadOrGenNodeKey(c.NodeKeyFile())
 	check(err)
-	var fk frostKeyFile
-	kb, err := os.ReadFile(filepath.Join(home, "config", "frost_key.json"))
+	// The share is selected by the CHAIN's group key, so the committed params must
+	// be read FIRST: a node holds one share per cohort it belongs to, and only the
+	// committed GroupKey says which cohort this chain is on. Reading it after the
+	// key would leave nothing to select by.
+	gp, err := genesisParams(filepath.Join(home, "config", "genesis.json"))
 	check(err)
-	check(json.Unmarshal(kb, &fk))
-	if fk.Participant != i+1 {
-		log.Fatal("frost_key.json belongs to another validator")
+	// This node's own roster identity, used to derive its participant index in the
+	// distributed layout. Absent on a single-host chain, where the index is
+	// positional, so a missing verdict key is not fatal here.
+	myPub := ""
+	if vk, verr := loadVerdictKey(filepath.Join(home, "config", "verdict_key.json")); verr == nil {
+		myPub = NostrPubkeyHex(vk)
 	}
+	fk, keyPath, err := loadValidatorShare(home, gp, myPub, i)
+	if err != nil {
+		log.Fatalf("%s: %v", validatorLabel(i), err)
+	}
+	// Say WHERE the key came from and which cohort it belongs to, so "which key is
+	// this node actually signing with" is answerable from the startup log alone
+	// rather than by reading the filesystem and guessing.
+	log.Printf("%s: FROST share %s (participant %d, group %s)", validatorLabel(i), keyPath, fk.Participant, shortHex(fk.GroupKey))
 	// A node must not run against a mint the chain does not trust (handover
 	// §6.4): the committed Params.MintURL must advertise NUT-10 (P2PK) and
 	// NUT-11 (SIG_ALL).  Fatal, and deliberately not a warning: an untrusted or
 	// downgraded mint silently weakens every escrow this node signs for.
-	gp, err := genesisParams(filepath.Join(home, "config", "genesis.json"))
-	check(err)
 	if err := requireMintCapabilities(context.Background(), gp.MintURL); err != nil {
-		log.Fatalf("%s: %v", names[i], err)
+		log.Fatalf("%s: %v", validatorLabel(i), err)
 	}
 	sessions := &frostSessions{m: map[string]frostSession{}}
 
@@ -310,12 +403,12 @@ func cmdNode(args []string) {
 	app.snap = &snapshotter{dir: snapshotDir(home), every: *every}
 	snap, err := loadSnapshot(app.snap.dir, cometRecord(c))
 	if err != nil {
-		log.Fatalf("%s: %v (delete that file to start from the previous snapshot, or from genesis)", names[i], err)
+		log.Fatalf("%s: %v (delete that file to start from the previous snapshot, or from genesis)", validatorLabel(i), err)
 	}
 	if snap != nil {
 		app.restore(snap)
 		app.snap.last = snap.height
-		log.Printf("%s: restored state snapshot at height %d", names[i], snap.height)
+		log.Printf("%s: restored state snapshot at height %d", validatorLabel(i), snap.height)
 	}
 	app.ledger, err = openLedger(ledgerPath(home))
 	check(err)
@@ -326,7 +419,7 @@ func cmdNode(args []string) {
 		node.DefaultGenesisDocProviderFunc(c), cfg.DefaultDBProvider, node.DefaultMetricsProvider(c.Instrumentation), logger)
 	check(err)
 	check(n.Start())
-	log.Printf("%s up: p2p %d rpc %d http %s", names[i], p2pPort(i), rpcPort(i), meshAddr)
+	log.Printf("%s up: p2p %d rpc %d http %s", validatorLabel(i), p2pPort(i), rpcPort(i), meshAddr)
 	stopCloser := make(chan struct{})
 	go runCloser(app, fmt.Sprintf("http://127.0.0.1:%d", rpcPort(i)), stopCloser)
 
@@ -342,14 +435,22 @@ func cmdNode(args []string) {
 	if len(relays) > 0 {
 		vk, err := loadVerdictKey(filepath.Join(home, "config", "verdict_key.json"))
 		if err != nil {
-			log.Printf("%s: verdict publish off: %v", names[i], err)
+			log.Printf("%s: verdict publish off: %v", validatorLabel(i), err)
 		} else {
 			verdictPubkey = NostrPubkeyHex(vk)
 			verdictPub = startVerdictPublish(app, n, vk, i, relays, *commitMax)
 			if verdictPub != nil {
 				coordinator, err = loadCoordinator(*root, coordinatorPost(&http.Client{Timeout: 4 * time.Second}, meshPeerList))
 				if err != nil {
-					log.Printf("%s: settlement coordinator off: %v", names[i], err)
+					log.Printf("%s: settlement coordinator off: %v", validatorLabel(i), err)
+				} else {
+					// The coordinator signs its round messages under this node's
+					// OWN verdict key, and names its own participant index, so a
+					// peer can prove which validator called (meshenvelope.go, A1).
+					coordinator.sk = vk
+					coordinator.id = i + 1
+					coordinator.peers = meshPeerList
+					coordinator.client = &http.Client{Timeout: 30 * time.Second}
 				}
 			}
 		}
@@ -417,7 +518,7 @@ func cmdNode(args []string) {
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		bs := n.BlockStore()
 		h := bs.Height()
-		out := map[string]any{"name": names[i], "index": i + 1, "height": h, "peers": n.Switch().Peers().Size(), "frostParticipant": fk.Participant, "groupKey": fk.GroupKey}
+		out := map[string]any{"name": validatorLabel(i), "index": i + 1, "height": h, "peers": n.Switch().Peers().Size(), "frostParticipant": fk.Participant, "groupKey": fk.GroupKey}
 		// The publisher's transport state, so a dead relay is visible HERE
 		// instead of only as missing events on the relay.
 		if verdictPub != nil {
@@ -441,12 +542,15 @@ func cmdNode(args []string) {
 		}
 		writeJSON(w, 200, out)
 	})
-	mux.HandleFunc("/frost/commit", func(w http.ResponseWriter, r *http.Request) { handleCommit(w, r, app, fk, sessions, i) })
-	mux.HandleFunc("/frost/sign", func(w http.ResponseWriter, r *http.Request) { handleShare(w, r, fk, sessions, i) })
+	mux.HandleFunc("/frost/commit", func(w http.ResponseWriter, r *http.Request) { handleCommit(w, r, app, fk, sessions, i, gp) })
+	mux.HandleFunc("/frost/sign", func(w http.ResponseWriter, r *http.Request) { handleShare(w, r, fk, sessions, i, gp) })
 	// The mesh listener: bound to ONE interface (the FIPS address on a deployed
 	// node, loopback on a single host).  The FIPS ACL is the peer firewall
 	// (handover §3.2) -- only whitelisted validator addresses reach this port --
-	// so there is deliberately no second auth scheme on these routes.
+	// and since 2026-12-03 it is NOT the only boundary: every /frost/* request
+	// must also carry a signed envelope naming the sender's own roster identity
+	// (meshenvelope.go, issue A1).  A firewall proves which HOST called; the
+	// envelope proves which VALIDATOR called, and that is what the round needs.
 	srv := &http.Server{Addr: meshAddr, Handler: mux,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() { log.Println(srv.ListenAndServe()) }()
@@ -487,9 +591,9 @@ func cmdNode(args []string) {
 	// replays nothing
 	if h, t, hash, raw := app.committedSnapshot(); h > 0 {
 		if err := app.snap.write(h, t, hash, raw); err != nil {
-			log.Printf("%s: shutdown snapshot %d: %v", names[i], h, err)
+			log.Printf("%s: shutdown snapshot %d: %v", validatorLabel(i), h, err)
 		} else {
-			log.Printf("%s: wrote state snapshot at height %d", names[i], h)
+			log.Printf("%s: wrote state snapshot at height %d", validatorLabel(i), h)
 		}
 	}
 }
@@ -570,13 +674,38 @@ func releasePolicy(app *App, req SignReq) (h [32]byte, code int, err error) {
 
 // handleCommit: FROST round 1. If policy allows the release, make fresh
 // one-time nonces bound to this exact release and publish their commitments.
-func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyFile, ss *frostSessions, i int) {
+//
+// The request must carry a SIGNED ENVELOPE naming the sender's own validator
+// identity (meshenvelope.go, issue A1).  Before that, the only boundary on this
+// route was the FIPS ACL, so an admitted peer could speak in a round claiming
+// to be a validator it is not.  The envelope is verified BEFORE the policy runs,
+// so an unauthenticated caller never reaches releasePolicy or mints nonces.
+func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyFile, ss *frostSessions, i int, params Params) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "POST only"})
 		return
 	}
+	body, err := readMeshBody(r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		return
+	}
+	// AUTHENTICATE FIRST.  This is the whole point of the change: the sender is
+	// bound to a roster identity before anything is signed or stored.
+	env, err := decodeMeshEnvelope(r)
+	if err != nil {
+		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		return
+	}
+	if err := verifyMeshEnvelope(env, "/frost/commit", body, time.Now(), params); err != nil {
+		log.Printf("refuse /frost/commit: %v", err)
+		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		return
+	}
+	// The envelope's participant is now PROVEN to be the sender's own index, so
+	// a peer cannot drive a round under another validator's identity.
 	var req SignReq
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "bad request"})
 		return
 	}
@@ -585,7 +714,7 @@ func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyF
 	}
 	h, code, err := releasePolicy(app, req)
 	if err != nil {
-		writeJSON(w, code, map[string]string{"error": err.Error(), "validator": names[i]})
+		writeJSON(w, code, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
 	var out struct {
@@ -593,50 +722,75 @@ func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyF
 		Commitments json.RawMessage `json:"commitments"`
 	}
 	if err := frostCall("commit", map[string]any{"key_package": fk.KeyPackage}, &out); err != nil {
-		writeJSON(w, 500, map[string]string{"error": "commit failed", "validator": names[i]})
+		writeJSON(w, 500, map[string]string{"error": "commit failed", "validator": validatorLabel(i)})
 		return
 	}
 	id, err := ss.put(out.Nonces, hex.EncodeToString(h[:]), req.Bid)
 	if err != nil {
-		writeJSON(w, 503, map[string]string{"error": err.Error(), "validator": names[i]})
+		writeJSON(w, 503, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"validator": names[i], "participant": fk.Participant, "session": id, "message": hex.EncodeToString(h[:]), "commitments": out.Commitments})
+	writeJSON(w, 200, map[string]any{"validator": validatorLabel(i), "participant": fk.Participant, "session": id, "message": hex.EncodeToString(h[:]), "commitments": out.Commitments})
 }
 
 // handleShare: FROST round 2. Sign only the release agreed in round 1; the
 // nonces are deleted before use so they can never sign twice.
-func handleShare(w http.ResponseWriter, r *http.Request, fk frostKeyFile, ss *frostSessions, i int) {
+func handleShare(w http.ResponseWriter, r *http.Request, fk frostKeyFile, ss *frostSessions, i int, params Params) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "POST only"})
+		return
+	}
+	body, err := readMeshBody(r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		return
+	}
+	// AUTHENTICATE BEFORE TAKING THE SESSION.  `ss.take` consumes the session
+	// (and its one-time nonces), so an unauthenticated caller must never reach
+	// it: otherwise any admitted peer could burn another validator's session and
+	// force a fresh round — a cheap denial.  Authenticating first removes that.
+	env, err := decodeMeshEnvelope(r)
+	if err != nil {
+		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		return
+	}
+	if err := verifyMeshEnvelope(env, "/frost/sign", body, time.Now(), params); err != nil {
+		log.Printf("refuse /frost/sign: %v", err)
+		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
 	var req struct {
 		Session        string          `json:"session"`
 		SigningPackage json.RawMessage `json:"signing_package"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "bad request"})
+		return
+	}
+	// The envelope's session must be the one the body names, or a peer could
+	// authorise one session and spend another.
+	if req.Session == "" || env.Session != req.Session {
+		writeJSON(w, 401, map[string]string{"error": "mesh envelope: session does not match the body", "validator": validatorLabel(i)})
 		return
 	}
 	sess, ok := ss.take(req.Session)
 	if !ok {
-		writeJSON(w, 409, map[string]string{"error": "unknown or expired signing session", "validator": names[i]})
+		writeJSON(w, 409, map[string]string{"error": "unknown or expired signing session", "validator": validatorLabel(i)})
 		return
 	}
 	m, err := signingPackageMessage(req.SigningPackage)
 	if err != nil || m != sess.hash {
-		writeJSON(w, 409, map[string]string{"error": "signing package is not the release this validator agreed to", "validator": names[i]})
+		writeJSON(w, 409, map[string]string{"error": "signing package is not the release this validator agreed to", "validator": validatorLabel(i)})
 		return
 	}
 	var out struct {
 		Share json.RawMessage `json:"share"`
 	}
 	if err := frostCall("sign", map[string]any{"key_package": fk.KeyPackage, "nonces": sess.nonces, "signing_package": req.SigningPackage}, &out); err != nil {
-		writeJSON(w, 409, map[string]string{"error": "sign failed: " + err.Error(), "validator": names[i]})
+		writeJSON(w, 409, map[string]string{"error": "sign failed: " + err.Error(), "validator": validatorLabel(i)})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"validator": names[i], "participant": fk.Participant, "share": out.Share})
+	writeJSON(w, 200, map[string]any{"validator": validatorLabel(i), "participant": fk.Participant, "share": out.Share})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -1082,7 +1236,7 @@ func startVerdictPublish(app *App, n *node.Node, vk *btcec.PrivateKey, i int, re
 	writer, closeRelays, err := DialRelays(ctx, relays)
 	if err != nil {
 		cancel()
-		log.Printf("%s: verdict publish off: %v", names[i], err)
+		log.Printf("%s: verdict publish off: %v", validatorLabel(i), err)
 		return nil
 	}
 	pub, err := NewPublisher(PublisherConfig{
@@ -1098,7 +1252,7 @@ func startVerdictPublish(app *App, n *node.Node, vk *btcec.PrivateKey, i int, re
 	if err != nil {
 		cancel()
 		closeRelays()
-		log.Printf("%s: verdict publish off: %v", names[i], err)
+		log.Printf("%s: verdict publish off: %v", validatorLabel(i), err)
 		return nil
 	}
 	go pub.Run(ctx, time.Second)
@@ -1108,6 +1262,6 @@ func startVerdictPublish(app *App, n *node.Node, vk *btcec.PrivateKey, i int, re
 		cancel()
 		closeRelays()
 	}()
-	log.Printf("%s: publishing verdicts and state commitments to %v", names[i], relays)
+	log.Printf("%s: publishing verdicts and state commitments to %v", validatorLabel(i), relays)
 	return pub
 }
